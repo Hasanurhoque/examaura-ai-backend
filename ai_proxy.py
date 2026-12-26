@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Co-Pilot Proxy (v31 - Cloud Neural TTS + Hey Lufiya Voice)")
+app = FastAPI(title="ExamAura Co-Pilot Proxy (v32 - Complete Agentic AI + Fuzzy Suggestions + Lufiya Voice)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -269,7 +269,7 @@ async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v31",
+        "version": "v32",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -278,7 +278,7 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v31",
+        "version": "v32",
         "vision_enabled": True,
         "google_news_rss": True,
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),

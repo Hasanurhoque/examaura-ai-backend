@@ -6,9 +6,13 @@ from datetime import datetime
 from urllib.parse import quote_plus
 import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
+try:
+    import edge_tts
+except Exception:
+    edge_tts = None
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Ultimate Agentic AI Proxy (v38 - SSE Stream + RAG + Safe Math Verifier + Auth Guard + Agent Loop)")
+app = FastAPI(title="ExamAura Ultimate AI Proxy (v40 - Crystal-Clear Neural TTS + Fixed Lufiya Brain + In-Popup Streaming)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -482,14 +486,14 @@ def build_model_chain(requested: str, brain_tier: str = "fast") -> list[str]:
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
 async def ping():
-    return {"ok": True, "v": "v38", "ts": int(time.time())}
+    return {"ok": True, "v": "v40", "ts": int(time.time())}
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v38",
+        "version": "v40",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -498,10 +502,11 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v38",
+        "version": "v40",
         "vision_enabled": True,
         "lufiya_nlu": True,
         "tts_wav": True,
+        "tts_edge_neural": edge_tts is not None,
         "super_brain": True,
         "deep_think_pro": True,
         "long_term_memory": True,
@@ -838,43 +843,142 @@ Return ONLY valid JSON with exact keys:
                         "suggestions": safe_sugg,
                         "lang": lang,
                         "model_used": mdl,
-                            "brain_tier": brain_tier,
                     }
             except Exception:
                 continue
 
     raise HTTPException(status_code=503, detail="Lufiya NLU busy; falling back to standard AI")
 
+SPOKEN_SCRIPT_CACHE: dict[str, tuple[float, str]] = {}
+
+def _clean_for_tts(raw_text: str, max_chars: int = 560) -> str:
+    s = str(raw_text or "")
+    s = re.sub(r"```[\s\S]*?```", " ", s)
+    s = re.sub(r"https?://\S+", "", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"[*_#`~>|]+", " ", s)
+    s = s.replace("₹", " rupees ").replace("%", " percent ").replace("&", " and ")
+    s = re.sub(r"\s*•\s*", ", ", s)
+    s = re.sub(r"\s*—\s*", ", ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_chars:
+        cut = s[:max_chars]
+        last_end = max(cut.rfind("."), cut.rfind("।"), cut.rfind("!"), cut.rfind("?"))
+        s = cut[:last_end + 1] if last_end > 160 else cut.rsplit(" ", 1)[0]
+    return s.strip()
+
+async def _to_native_spoken_script(text: str, detected_lang: str, api_key: str) -> tuple[str, str]:
+    """Convert Banglish -> natural Bengali (বাংলা) or Hinglish -> Hindi (हिन्दी) so Neural TTS pronounces clearly!"""
+    if detected_lang == "bn":
+        return text, "bn-IN"
+    if detected_lang == "hi":
+        return text, "hi-IN"
+    if detected_lang not in ("bn_latn", "hi_latn") or not api_key:
+        return text, "en-IN"
+
+    target_tag = "bn-IN" if detected_lang == "bn_latn" else "hi-IN"
+    target_name = "natural spoken Bengali script (বাংলা)" if detected_lang == "bn_latn" else "natural spoken Hindi Devanagari (हिन्दी)"
+    c_key = hashlib.sha256(f"{target_tag}|{text}".encode("utf-8")).hexdigest()[:24]
+    cached = SPOKEN_SCRIPT_CACHE.get(c_key)
+    if cached and time.time() < cached[0]:
+        return cached[1], target_tag
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={api_key}"
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": (
+                        f"Convert this Romanized text into {target_name} for clear text-to-speech pronunciation. "
+                        f"Keep English technical words natural (written phonetically or cleanly). "
+                        f"Output ONLY the converted text, no explanations or quotes:\n{text}"
+                    )
+                }]
+            }],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 400},
+        }
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.post(url, json=payload)
+            if r.status_code == 200:
+                data = r.json()
+                out = "".join(
+                    p.get("text", "")
+                    for c in data.get("candidates", [])
+                    for p in (c.get("content") or {}).get("parts", [])
+                ).strip()
+                out = re.sub(r'^["\'`]+|["\'`]+$', "", out).strip()
+                if out:
+                    if len(SPOKEN_SCRIPT_CACHE) > 120:
+                        SPOKEN_SCRIPT_CACHE.pop(next(iter(SPOKEN_SCRIPT_CACHE)))
+                    SPOKEN_SCRIPT_CACHE[c_key] = (time.time() + 3600, out)
+                    return out, target_tag
+    except Exception:
+        pass
+    return text, target_tag
+
 @app.post("/api/ai/tts")
-async def synthesize_tts(req: TtsReq):
+async def synthesize_tts(req: TtsReq, request: Request):
     from fastapi.responses import Response
-    clean_text = re.sub(r"\s+", " ", (req.text or "").strip())[:1000]
+    enforce_rate_limit(request)
+    clean_text = _clean_for_tts(req.text, max_chars=560)
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is required for TTS")
 
-    lang = (req.lang or "auto").strip().lower()
-    if lang == "auto":
-        lang = "bn-IN" if re.search(r"[\u0980-\u09FF]", clean_text) else "en-IN"
+    req_lang = (req.lang or "auto").strip().lower()
+    detected = detect_lang(clean_text)
+    if req_lang.startswith("bn"):
+        detected = "bn" if re.search(r"[\u0980-\u09FF]", clean_text) else "bn_latn"
+    elif req_lang.startswith("hi"):
+        detected = "hi" if re.search(r"[\u0900-\u097F]", clean_text) else "hi_latn"
+    elif req_lang.startswith("en"):
+        detected = "en"
 
-    cache_key = hashlib.sha256(f"v34|{lang}|{clean_text}".encode("utf-8")).hexdigest()[:24]
+    cache_key = hashlib.sha256(f"v40|{detected}|{clean_text}".encode("utf-8")).hexdigest()[:24]
     cached = TTS_CACHE.get(cache_key)
     if cached and time.time() < cached[0]:
-        return Response(content=cached[1], media_type=cached[2])
+        return Response(content=cached[1], media_type=cached[2], headers={"X-TTS-Engine": "cache"})
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if api_key:
+    spoken_text, lang_tag = await _to_native_spoken_script(clean_text, detected, api_key)
+
+    # TIER 1: Microsoft Neural TTS (edge-tts) — ultra-clear West Bengal Bengali, Hindi & Indian English MP3 (~0.6s!)
+    if edge_tts is not None:
+        voice_map = {
+            "bn-IN": "bn-IN-TanishaaNeural",
+            "hi-IN": "hi-IN-SwaraNeural",
+            "en-IN": "en-IN-NeerjaNeural",
+        }
+        voice_name = voice_map.get(lang_tag, "en-IN-NeerjaNeural")
         try:
-            tts_models = ["gemini-2.5-flash-preview-tts"]
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                for mdl in tts_models:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+            comm = edge_tts.Communicate(spoken_text, voice=voice_name, rate="+2%", pitch="+0Hz")
+            chunks = []
+            async for ch in comm.stream():
+                if ch.get("type") == "audio" and ch.get("data"):
+                    chunks.append(ch["data"])
+            mp3_bytes = b"".join(chunks)
+            if len(mp3_bytes) > 600:
+                if len(TTS_CACHE) > 90:
+                    TTS_CACHE.pop(next(iter(TTS_CACHE)))
+                TTS_CACHE[cache_key] = (time.time() + 1800, mp3_bytes, "audio/mpeg")
+                return Response(content=mp3_bytes, media_type="audio/mpeg", headers={"X-TTS-Engine": f"edge-{voice_name}"})
+        except Exception:
+            pass
+
+    # TIER 2: Gemini 2.5 Flash Preview TTS (Kore / Aoede) — natural human WAV fallback
+    if api_key:
+        lang_label = "Bengali (West Bengal accent)" if lang_tag == "bn-IN" else ("Hindi" if lang_tag == "hi-IN" else "Indian English")
+        try:
+            async with httpx.AsyncClient(timeout=24.0) as client:
+                for v_name in ("Kore", "Aoede"):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={api_key}"
                     payload = {
-                        "contents": [{"role": "user", "parts": [{"text": f"Speak this naturally, clearly, and warmly like a friendly human assistant in {lang} without adding extra commentary:\n{clean_text}"}]}],
+                        "contents": [{"role": "user", "parts": [{"text": f"Read ONLY the following text aloud clearly, smoothly, and warmly in {lang_label} with crisp pronunciation:\n{spoken_text}"}]}],
                         "generationConfig": {
                             "responseModalities": ["AUDIO"],
                             "speechConfig": {
                                 "voiceConfig": {
-                                    "prebuiltVoiceConfig": {"voiceName": "Aoede"}
+                                    "prebuiltVoiceConfig": {"voiceName": v_name}
                                 }
                             }
                         }
@@ -889,21 +993,19 @@ async def synthesize_tts(req: TtsReq):
                                     import base64
                                     raw_audio = base64.b64decode(inline["data"])
                                     mime = (inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000").lower()
-                                    # Convert raw PCM L16 into standard RIFF/WAV so Chrome/Android <audio> plays cleanly!
                                     if "pcm" in mime or "l16" in mime or not raw_audio.startswith((b"RIFF", b"ID3", b"\xff\xfb", b"OggS")):
                                         rate_m = re.search(r"rate=(\d+)", mime)
                                         sr = int(rate_m.group(1)) if rate_m else 24000
                                         raw_audio = _pcm_to_wav(raw_audio, sample_rate=sr)
                                         mime = "audio/wav"
-                                    if len(TTS_CACHE) > 80:
+                                    if len(TTS_CACHE) > 90:
                                         TTS_CACHE.pop(next(iter(TTS_CACHE)))
                                     TTS_CACHE[cache_key] = (time.time() + 1800, raw_audio, mime)
-                                    return Response(content=raw_audio, media_type=mime)
+                                    return Response(content=raw_audio, media_type=mime, headers={"X-TTS-Engine": f"gemini-{v_name}"})
         except Exception:
             pass
 
     raise HTTPException(status_code=503, detail="Cloud neural audio unavailable; use client fallback")
-
 
 
 @app.post("/api/ai/stream")

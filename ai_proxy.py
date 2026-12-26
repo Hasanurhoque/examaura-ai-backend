@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Super AI Proxy (v28 - Receipts + Source Guard + Translation Cache + Role Guard)")
+app = FastAPI(title="ExamAura Co-Pilot Proxy (v31 - Cloud Neural TTS + Hey Lufiya Voice)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -269,7 +269,7 @@ async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v28",
+        "version": "v31",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -278,7 +278,7 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v28",
+        "version": "v31",
         "vision_enabled": True,
         "google_news_rss": True,
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),
@@ -426,6 +426,9 @@ async def ask_ai(req: AskReq):
                             "role_guard": True,
                             "source_guard": True,
                             "translation_cache": True,
+                            "idempotency_ready": True,
+                            "copilot_tools": True,
+                            "lufiya_voice": True,
                             "agent_actions": [],
                         }
                         if cache_key:
@@ -438,3 +441,63 @@ async def ask_ai(req: AskReq):
                 last_err = str(exc)
 
     raise HTTPException(status_code=last_status, detail=last_err or "All Gemini models failed")
+
+
+class TtsReq(BaseModel):
+    text: str
+    lang: str = "auto"
+
+TTS_CACHE: dict[str, tuple[float, bytes, str]] = {}
+
+@app.post("/api/ai/tts")
+async def synthesize_tts(req: TtsReq):
+    from fastapi.responses import Response
+    clean_text = re.sub(r"\s+", " ", (req.text or "").strip())[:1200]
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is required for TTS")
+
+    lang = (req.lang or "auto").strip().lower()
+    if lang == "auto":
+        lang = "bn-IN" if re.search(r"[\u0980-\u09FF]", clean_text) else "en-IN"
+
+    cache_key = hashlib.sha256(f"v31|{lang}|{clean_text}".encode("utf-8")).hexdigest()[:24]
+    cached = TTS_CACHE.get(cache_key)
+    if cached and time.time() < cached[0]:
+        return Response(content=cached[1], media_type=cached[2])
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if api_key:
+        try:
+            tts_models = ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash"]
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                for mdl in tts_models:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+                    payload = {
+                        "contents": [{"role": "user", "parts": [{"text": f"Read this naturally and warmly like a human tutor ({lang}): {clean_text}"}]}],
+                        "generationConfig": {
+                            "responseModalities": ["AUDIO"],
+                            "speechConfig": {
+                                "voiceConfig": {
+                                    "prebuiltVoiceConfig": {"voiceName": "Aoede"}
+                                }
+                            }
+                        }
+                    }
+                    r = await client.post(url, json=payload)
+                    if r.status_code == 200:
+                        data = r.json()
+                        for cand in data.get("candidates", []):
+                            for part in (cand.get("content") or {}).get("parts", []):
+                                inline = part.get("inlineData") or {}
+                                if inline.get("data"):
+                                    import base64
+                                    raw_audio = base64.b64decode(inline["data"])
+                                    mime = inline.get("mimeType") or "audio/wav"
+                                    if len(TTS_CACHE) > 80:
+                                        TTS_CACHE.pop(next(iter(TTS_CACHE)))
+                                    TTS_CACHE[cache_key] = (time.time() + 1800, raw_audio, mime)
+                                    return Response(content=raw_audio, media_type=mime)
+        except Exception:
+            pass
+
+    raise HTTPException(status_code=503, detail="Cloud neural audio unavailable; use client fallback")

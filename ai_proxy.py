@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Co-Pilot Proxy (v32 - Complete Agentic AI + Fuzzy Suggestions + Lufiya Voice)")
+app = FastAPI(title="ExamAura Co-Pilot Proxy (v34 - Lufiya Universal NLU Brain + Playable Neural WAV TTS)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -269,7 +269,7 @@ async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v32",
+        "version": "v34",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -278,7 +278,7 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v32",
+        "version": "v34",
         "vision_enabled": True,
         "google_news_rss": True,
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),
@@ -447,12 +447,153 @@ class TtsReq(BaseModel):
     text: str
     lang: str = "auto"
 
+class LufiyaReq(BaseModel):
+    text: str
+    role: str = "student"
+    current_view: str = "student"
+    current_tab: str = "home"
+    stats: dict = {}
+    history: list = []
+
 TTS_CACHE: dict[str, tuple[float, bytes, str]] = {}
+
+def _pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, bits_per_sample: int = 16) -> bytes:
+    import struct
+    byte_rate = sample_rate * channels * (bits_per_sample // 8)
+    block_align = channels * (bits_per_sample // 8)
+    data_size = len(pcm_bytes)
+    riff_size = 36 + data_size
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", riff_size, b"WAVE",
+        b"fmt ", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample,
+        b"data", data_size,
+    )
+    return header + pcm_bytes
+
+def _extract_json_obj(raw: str) -> dict:
+    s = (raw or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    import json as _json
+    try:
+        obj = _json.loads(s)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", s)
+        if m:
+            try:
+                obj = _json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
+@app.post("/api/ai/lufiya")
+async def lufiya_brain(req: LufiyaReq):
+    user_text = (req.text or "").strip()[:1200]
+    if not user_text:
+        raise HTTPException(status_code=400, detail="Text is required")
+
+    lang = detect_lang(user_text)
+    role = "admin" if (req.role or "").strip().lower() == "admin" else "student"
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured")
+
+    lang_rule = {
+        "bn": "Reply in natural, warm Bengali script (বাংলা).",
+        "bn_latn": "Reply in natural, warm Romanized Bengali (Banglish, Latin letters ONLY, e.g. 'Thik ache, dark mode chalu kore dilam!').",
+        "hi": "Reply in natural, warm Hindi Devanagari (हिन्दी).",
+        "hi_latn": "Reply in natural, warm Hinglish (Latin letters ONLY).",
+        "en": "Reply in clear, warm Indian English.",
+    }.get(lang, "Match the user's exact language and script.")
+
+    stats_str = str(req.stats or {})[:350]
+    sys_prompt = f"""You are Lufiya, the smart, warm voice & command AI assistant built into ExamAura Pro (Indian competitive exam prep platform: SSC, Railways, WBPSC, Banking, UPSC).
+Your job is to understand EVERYTHING the user says — even with voice-recognition typos, informal Bangla/Banglish/Hindi/English slang, indirect requests, or multi-step instructions — and output STRICT JSON ONLY.
+
+User role: {role}
+Current screen: view={req.current_view}, tab={req.current_tab}
+User live stats: {stats_str}
+Language rule: {lang_rule}
+
+Allowed actions (output ONLY from this list):
+- {{"action":"set_theme","theme":"dark"|"light","label":"...","safeInstant":true,"adminOnly":false}}
+- {{"action":"nav","tab":"home"|"live"|"free"|"series"|"chapter"|"pyq"|"dailyquiz"|"study"|"chat"|"dest"|"toppers"|"mistakes"|"saved"|"history"|"rank"|"drawer"|"ai_studio","label":"...","safeInstant":true,"adminOnly":false}}
+- {{"action":"run_analysis","scope":"student"|"platform_and_student","label":"Bilingual Analysis","safeInstant":true,"adminOnly":false}}
+- {{"action":"undo","label":"Undo last action","safeInstant":true,"adminOnly":false}}
+- Admin-only actions (ONLY include if user role is admin):
+  - {{"action":"nav","tab":"admin_stats"|"admin_tests"|"admin_users"|"admin_content"|"admin_chat"|"admin_settings","label":"...","safeInstant":true,"adminOnly":true}}
+  - {{"action":"set_ticker","text":"<notice text>","label":"Publish Notice","safeInstant":false,"adminOnly":true}}
+  - {{"action":"clear_ticker","label":"Turn OFF Notice","safeInstant":false,"adminOnly":true}}
+  - {{"action":"grant_pro","email":"<email>","days":30,"label":"Grant PRO Pass","safeInstant":false,"adminOnly":true}}
+  - {{"action":"create_draft_mcqs","count":10,"topic":"<topic>","label":"Create Draft MCQs","safeInstant":false,"adminOnly":true}}
+  - {{"action":"open_admin_queue","label":"Open Admin UTR Queue","safeInstant":true,"adminOnly":true}}
+
+Routing rules:
+1. If the user gives a website command (even indirectly like "chokhe alo lagche screen kalo koro" -> set_theme dark, "amar bhul proshno dekhao" -> nav mistakes, "typing practice korbo" -> nav dest, "ajker news/current affairs porbo" -> nav study, "leaderboard/rank dekhao" -> nav rank, "score analysis koro" -> run_analysis, "home e jao" -> nav home, "mock test debo" -> nav live or series), return the matching actions in "actions", set "needs_full_ai": false, and write a short friendly spoken confirmation in "reply" (1-2 sentences).
+2. If the user asks a quick conversational greeting ("hi lufiya", "kemon acho", "tumi ki korte paro"), reply warmly in 1-2 short sentences with "actions": [] and "needs_full_ai": false.
+3. If the user asks a study doubt, GK/current affairs question, math/reasoning problem, coding question, or detailed explanation (e.g. "Article 21 ki?", "ajker match ke jitlo?", "SSC CGL syllabus ki?", "Python loop bojhao"), set "needs_full_ai": true, "actions": [], and put a brief transition in "reply" (or a concise answer if simple).
+4. If the user wants BOTH an action AND a question, include the actions AND set "needs_full_ai": true.
+5. If unclear/ambiguous command, provide 2-3 helpful clickable items in "suggestions" with the same action schema.
+
+Return ONLY valid JSON with exact keys:
+{{"reply":"string","actions":[],"needs_full_ai":false,"suggestions":[]}}"""
+
+    contents = []
+    for h in (req.history or [])[-4:]:
+        if isinstance(h, dict) and h.get("text"):
+            r_name = "model" if h.get("role") in ("ai", "model") else "user"
+            contents.append({"role": r_name, "parts": [{"text": str(h["text"])[:400]}]})
+    contents.append({"role": "user", "parts": [{"text": user_text}]})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": sys_prompt}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 650,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    async with httpx.AsyncClient(timeout=22.0) as client:
+        for mdl in models:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+                r = await client.post(url, json=payload)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                raw_txt = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                parsed = _extract_json_obj(raw_txt)
+                if parsed:
+                    actions = parsed.get("actions") if isinstance(parsed.get("actions"), list) else []
+                    # Enforce role boundary on server side!
+                    safe_actions = [a for a in actions if isinstance(a, dict) and a.get("action") and (role == "admin" or not a.get("adminOnly"))]
+                    suggestions = parsed.get("suggestions") if isinstance(parsed.get("suggestions"), list) else []
+                    safe_sugg = [s for s in suggestions if isinstance(s, dict) and (role == "admin" or not s.get("adminOnly"))][:3]
+                    return {
+                        "reply": str(parsed.get("reply") or "").strip(),
+                        "actions": safe_actions,
+                        "needs_full_ai": bool(parsed.get("needs_full_ai", False)),
+                        "suggestions": safe_sugg,
+                        "lang": lang,
+                        "model_used": mdl,
+                    }
+            except Exception:
+                continue
+
+    raise HTTPException(status_code=503, detail="Lufiya NLU busy; falling back to standard AI")
 
 @app.post("/api/ai/tts")
 async def synthesize_tts(req: TtsReq):
     from fastapi.responses import Response
-    clean_text = re.sub(r"\s+", " ", (req.text or "").strip())[:1200]
+    clean_text = re.sub(r"\s+", " ", (req.text or "").strip())[:1000]
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text is required for TTS")
 
@@ -460,7 +601,7 @@ async def synthesize_tts(req: TtsReq):
     if lang == "auto":
         lang = "bn-IN" if re.search(r"[\u0980-\u09FF]", clean_text) else "en-IN"
 
-    cache_key = hashlib.sha256(f"v31|{lang}|{clean_text}".encode("utf-8")).hexdigest()[:24]
+    cache_key = hashlib.sha256(f"v34|{lang}|{clean_text}".encode("utf-8")).hexdigest()[:24]
     cached = TTS_CACHE.get(cache_key)
     if cached and time.time() < cached[0]:
         return Response(content=cached[1], media_type=cached[2])
@@ -468,12 +609,12 @@ async def synthesize_tts(req: TtsReq):
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
-            tts_models = ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash"]
+            tts_models = ["gemini-2.5-flash-preview-tts"]
             async with httpx.AsyncClient(timeout=25.0) as client:
                 for mdl in tts_models:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
                     payload = {
-                        "contents": [{"role": "user", "parts": [{"text": f"Read this naturally and warmly like a human tutor ({lang}): {clean_text}"}]}],
+                        "contents": [{"role": "user", "parts": [{"text": f"Speak this naturally, clearly, and warmly like a friendly human assistant in {lang} without adding extra commentary:\n{clean_text}"}]}],
                         "generationConfig": {
                             "responseModalities": ["AUDIO"],
                             "speechConfig": {
@@ -492,7 +633,13 @@ async def synthesize_tts(req: TtsReq):
                                 if inline.get("data"):
                                     import base64
                                     raw_audio = base64.b64decode(inline["data"])
-                                    mime = inline.get("mimeType") or "audio/wav"
+                                    mime = (inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000").lower()
+                                    # Convert raw PCM L16 into standard RIFF/WAV so Chrome/Android <audio> plays cleanly!
+                                    if "pcm" in mime or "l16" in mime or not raw_audio.startswith((b"RIFF", b"ID3", b"\xff\xfb", b"OggS")):
+                                        rate_m = re.search(r"rate=(\d+)", mime)
+                                        sr = int(rate_m.group(1)) if rate_m else 24000
+                                        raw_audio = _pcm_to_wav(raw_audio, sample_rate=sr)
+                                        mime = "audio/wav"
                                     if len(TTS_CACHE) > 80:
                                         TTS_CACHE.pop(next(iter(TTS_CACHE)))
                                     TTS_CACHE[cache_key] = (time.time() + 1800, raw_audio, mime)

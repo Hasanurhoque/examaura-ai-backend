@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from datetime import datetime
@@ -7,7 +8,7 @@ import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Co-Pilot Proxy (v35 - Verified Lufiya UI + Universal Brain + Playable WAV TTS)")
+app = FastAPI(title="ExamAura Ultimate Agentic AI Proxy (v38 - SSE Stream + RAG + Safe Math Verifier + Auth Guard + Agent Loop)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +22,167 @@ app.add_middleware(
 AI_CACHE: dict[str, tuple[float, dict]] = {}
 MAX_CACHE_ITEMS = 250
 
+# === v38 Security: Per-IP Rate Limiter + Firebase ID Token Verification ===
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "45") or "45")
+ADMIN_EMAILS = {
+    e.strip().lower()
+    for e in os.getenv("ADMIN_EMAILS", "hasanurh010@gmail.com").split(",")
+    if e.strip()
+}
+_IP_HITS: dict[str, list[float]] = {}
+_TOKEN_CACHE: dict[str, tuple[float, dict]] = {}
+
+def enforce_rate_limit(request: Request):
+    now = time.time()
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = xff or (request.client.host if request.client else "unknown")
+    bucket = [t for t in _IP_HITS.get(ip, []) if now - t < 60.0]
+    if len(bucket) >= RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded — please wait a few seconds.")
+    bucket.append(now)
+    _IP_HITS[ip] = bucket
+    if len(_IP_HITS) > 1000:
+        _IP_HITS.pop(next(iter(_IP_HITS)))
+
+async def verify_firebase_role(request: Request, claimed_role: str) -> tuple[str, str]:
+    """Verify Firebase ID Token via Identity Toolkit when FIREBASE_WEB_API_KEY is configured."""
+    token = (request.headers.get("x-firebase-token") or "").strip()
+    fb_key = os.getenv("FIREBASE_WEB_API_KEY", "").strip()
+    role = "admin" if (claimed_role or "").strip().lower() == "admin" else "student"
+
+    if not fb_key:
+        # Backward-compatible mode when FIREBASE_WEB_API_KEY isn't set on Render yet
+        return role, ""
+
+    if not token:
+        # Strict downgrade to student if Firebase verification is enabled and token missing
+        return "student", ""
+
+    tk_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+    cached = _TOKEN_CACHE.get(tk_hash)
+    if cached and time.time() < cached[0]:
+        info = cached[1]
+        em = str(info.get("email") or "").lower()
+        return ("admin" if em in ADMIN_EMAILS else "student"), em
+
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.post(
+                f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={fb_key}",
+                json={"idToken": token},
+            )
+            if r.status_code == 200:
+                users = (r.json() or {}).get("users") or []
+                if users:
+                    em = str(users[0].get("email") or "").strip().lower()
+                    _TOKEN_CACHE[tk_hash] = (time.time() + 300, {"email": em})
+                    return ("admin" if em in ADMIN_EMAILS else "student"), em
+    except Exception:
+        pass
+
+    return "student", ""
+
+# === v38 Safe AST Math Verifier (Zero eval(), prevents arithmetic hallucinations) ===
+import ast as _ast
+import math as _math
+
+_SAFE_MATH_FUNCS = {
+    "sqrt": _math.sqrt,
+    "abs": abs,
+    "round": round,
+    "floor": _math.floor,
+    "ceil": _math.ceil,
+    "sin": _math.sin,
+    "cos": _math.cos,
+    "tan": _math.tan,
+    "log": _math.log,
+    "log10": _math.log10,
+    "exp": _math.exp,
+    "pow": pow,
+    "factorial": lambda n: _math.factorial(int(n)) if 0 <= int(n) <= 50 else (_ for _ in ()).throw(ValueError("range")),
+    "gcd": lambda a, b: _math.gcd(int(a), int(b)),
+}
+_SAFE_MATH_CONSTS = {"pi": _math.pi, "e": _math.e}
+
+def _eval_math_node(node):
+    if isinstance(node, _ast.Expression):
+        return _eval_math_node(node.body)
+    if isinstance(node, _ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, _ast.UnaryOp) and isinstance(node.op, (_ast.UAdd, _ast.USub)):
+        v = _eval_math_node(node.operand)
+        return +v if isinstance(node.op, _ast.UAdd) else -v
+    if isinstance(node, _ast.BinOp):
+        l = _eval_math_node(node.left)
+        r = _eval_math_node(node.right)
+        if isinstance(node.op, _ast.Add): return l + r
+        if isinstance(node.op, _ast.Sub): return l - r
+        if isinstance(node.op, _ast.Mult): return l * r
+        if isinstance(node.op, _ast.Div):
+            if r == 0: raise ValueError("div0")
+            return l / r
+        if isinstance(node.op, _ast.FloorDiv):
+            if r == 0: raise ValueError("div0")
+            return l // r
+        if isinstance(node.op, _ast.Mod):
+            if r == 0: raise ValueError("div0")
+            return l % r
+        if isinstance(node.op, _ast.Pow):
+            if abs(r) > 300: raise ValueError("pow_range")
+            return l ** r
+    if isinstance(node, _ast.Name) and node.id in _SAFE_MATH_CONSTS:
+        return _SAFE_MATH_CONSTS[node.id]
+    if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and node.func.id in _SAFE_MATH_FUNCS:
+        args = [_eval_math_node(a) for a in node.args[:3]]
+        return _SAFE_MATH_FUNCS[node.func.id](*args)
+    raise ValueError("unsafe_expr")
+
+def safe_eval_math(expr: str):
+    cleaned = (expr or "").strip()
+    if not cleaned or len(cleaned) > 120:
+        return None
+    # Normalize unicode math signs and "X% of Y"
+    cleaned = cleaned.replace("×", "*").replace("÷", "/").replace("^", "**").replace(",", "")
+    pct_m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*%\s*(?:of|er)\s*(\d+(?:\.\d+)?)\s*$", cleaned, re.I)
+    if pct_m:
+        cleaned = f"({pct_m.group(1)}/100)*{pct_m.group(2)}"
+    if not re.match(r"^[0-9a-zA-Z_+\-*/%().\s]+$", cleaned):
+        return None
+    try:
+        tree = _ast.parse(cleaned, mode="eval")
+        val = _eval_math_node(tree)
+        if isinstance(val, float):
+            if _math.isnan(val) or _math.isinf(val):
+                return None
+            if abs(val - round(val)) < 1e-10:
+                val = int(round(val))
+            else:
+                val = round(val, 6)
+        return val
+    except Exception:
+        return None
+
+def extract_verified_math_hint(prompt: str) -> str:
+    p = (prompt or "").strip()
+    if not p or len(p) > 400:
+        return ""
+    # Check "X% of Y"
+    pct = re.search(r"(\d+(?:\.\d+)?\s*%\s*(?:of|er)\s*\d+(?:\.\d+)?)", p, re.I)
+    if pct:
+        val = safe_eval_math(pct.group(1))
+        if val is not None:
+            return f"\n\n[VERIFIED MATH CALCULATOR]: {pct.group(1)} = {val} (use this exact verified value)."
+    # Check explicit arithmetic expression with at least one operator
+    expr_m = re.search(r"((?:sqrt|sin|cos|tan|log|log10|factorial)?\s*[\(\d][\d\s+\-*/×÷^().%]{2,60}\d\)?)", p)
+    if expr_m:
+        cand = expr_m.group(1).strip()
+        if re.search(r"[+\-*/×÷^%]", cand) and not re.match(r"^\d{4}-\d{2}-\d{2}$", cand):
+            val = safe_eval_math(cand)
+            if val is not None:
+                return f"\n\n[VERIFIED MATH CALCULATOR]: {cand} = {val} (use this exact verified value)."
+    return ""
+
+
 class AskReq(BaseModel):
     prompt: str
     system: str = ""
@@ -32,6 +194,8 @@ class AskReq(BaseModel):
     file_data_url: str = ""
     file_name: str = ""
     file_text: str = ""
+    memory: dict = {}
+    rag_context: str = ""
 
 BANGLISH_RE = re.compile(
     r"\b(ki|kemon|keno|korte|koro|korbo|kotha|valo|bhalo|ache|achhe|diche|dichhe|amar|tomar|"
@@ -251,25 +415,81 @@ async def fetch_live_web_context(query: str, lang: str = "en") -> tuple[str, str
 
     return "", "none", []
 
-def build_model_chain(requested: str) -> list[str]:
-    candidates = [
-        (requested or "").strip(),
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-    ]
+DEEP_BRAIN_RE = re.compile(
+    r"\b(step[- ]by[- ]step|prove|derive|architecture|system design|roadmap|essay|mains|"
+    r"compare in detail|full plan|strategy|debug|optimize|refactor|algorithm|machine learning|"
+    r"agentic ai|langchain|langgraph|fastapi|python code|full code|deep explain|bistarito|"
+    r"bhalo kore bojhao|complex|solve carefully|integration|differentiation|trigonometry|"
+    r"probability|permutation|combination|data interpretation|syllabus plan|business plan)\b",
+    re.I,
+)
+
+def classify_brain_tier(prompt: str, mode: str = "tutor", has_media: bool = False) -> str:
+    m = (mode or "tutor").strip().lower()
+    p = (prompt or "").strip()
+    if m == "deep":
+        return "deep"
+    if m == "code" and len(p) >= 35:
+        return "deep"
+    if len(p) >= 240 or DEEP_BRAIN_RE.search(p):
+        return "deep"
+    return "fast"
+
+def format_memory_block(memory: dict) -> str:
+    if not isinstance(memory, dict) or not memory:
+        return ""
+    lines = []
+    if memory.get("user_name"):
+        lines.append(f"- User Name: {str(memory['user_name'])[:60]}")
+    if memory.get("role"):
+        lines.append(f"- Role: {str(memory['role'])[:20]}")
+    if memory.get("target_exam"):
+        lines.append(f"- Target Exam: {str(memory['target_exam'])[:50]}")
+    if memory.get("attempts_count"):
+        lines.append(f"- ExamAura Stats: {memory.get('attempts_count', 0)} tests, {memory.get('avg_accuracy', 0)}% avg accuracy, {memory.get('mistakes_count', 0)} saved mistakes")
+    weak = memory.get("weak_subjects") or []
+    if isinstance(weak, list) and weak:
+        lines.append("- Weak Subjects: " + ", ".join(str(x)[:40] for x in weak[:3]))
+    notes = memory.get("saved_notes") or []
+    if isinstance(notes, list) and notes:
+        lines.append("- User Saved Memories: " + " | ".join(str(x)[:140] for x in notes[:10]))
+    if not lines:
+        return ""
+    return "\n\nUSER LONG-TERM MEMORY (use naturally when helpful, do not announce unless asked):\n" + "\n".join(lines)
+
+def build_model_chain(requested: str, brain_tier: str = "fast") -> list[str]:
+    req_m = (requested or "").strip()
+    if brain_tier == "deep":
+        candidates = [
+            "gemini-2.5-pro",
+            req_m,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+        ]
+    else:
+        candidates = [
+            req_m,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+        ]
     out = []
     for m in candidates:
         if m and m not in out:
             out.append(m)
     return out
 
+@app.api_route("/ping", methods=["GET", "HEAD"])
+async def ping():
+    return {"ok": True, "v": "v38", "ts": int(time.time())}
+
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v35",
+        "version": "v38",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -278,10 +498,18 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v35",
+        "version": "v38",
         "vision_enabled": True,
         "lufiya_nlu": True,
         "tts_wav": True,
+        "super_brain": True,
+        "deep_think_pro": True,
+        "long_term_memory": True,
+        "sse_streaming": True,
+        "rag_enabled": True,
+        "math_verifier": True,
+        "agent_loop": True,
+        "firebase_auth_guard": bool(os.getenv("FIREBASE_WEB_API_KEY", "").strip()),
         "google_news_rss": True,
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),
         "serper_configured": bool(os.getenv("SERPER_API_KEY", "").strip()),
@@ -291,7 +519,8 @@ async def health():
     }
 
 @app.post("/api/ai/ask")
-async def ask_ai(req: AskReq):
+async def ask_ai(req: AskReq, request: Request):
+    enforce_rate_limit(request)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured on Render server")
@@ -334,6 +563,7 @@ async def ask_ai(req: AskReq):
         "web": "LIVE WEB MODE: Synthesize the latest verified facts with clear dates and bullet points.",
         "code": "CODE MODE: Provide clean, copy-paste-ready runnable code with concise explanation and edge-case tips.",
         "bangla": "BANGLA TUTOR MODE: Explain warmly in natural Bengali with easy real-life examples.",
+        "deep": "DEEP THINK SUPER BRAIN MODE: Think thoroughly step-by-step, verify every calculation and edge case, give structured expert-level clarity, real examples, and actionable next steps.",
         "tutor": "UNIVERSAL PRO MODE: Give the direct answer first, structured with clear headings/bullets, step-by-step math when needed, and practical clarity.",
     }.get(req.mode, "")
 
@@ -342,12 +572,22 @@ async def ask_ai(req: AskReq):
         "Prioritize these verified live results and mention dates clearly."
         if web_ctx else ""
     )
+    mem_block = format_memory_block(req.memory)
+    web_guard = (
+        "CRITICAL FACT-CHECK: If verified live search results are missing for a 2025/2026 election result, current officeholder (CM/PM/Minister), live match score, or breaking news, DO NOT GUESS or fabricate numbers/names. Clearly say live verification is needed."
+        if use_web and not web_ctx else ""
+    )
     acc_rule = (
         f"CURRENT DATE: {today_str}. Never claim the current year is 2024 or any past year. "
         "Verify all math calculations step-by-step before stating the final answer. "
-        "Never invent facts, dates, or citations; if data is unavailable, state it honestly."
+        f"Never invent facts, dates, or citations; if data is unavailable, state it honestly. {web_guard}"
     )
-    sys_prompt = f"{req.system} {mode_boost} {acc_rule} {lang_rule}{web_block}".strip()
+    rag_block = (
+        f"\n\nEXAMAURA STUDY VAULT RAG CONTEXT (prioritize these verified platform notes when relevant):\n{req.rag_context[:2600]}"
+        if (req.rag_context or "").strip() else ""
+    )
+    math_block = extract_verified_math_hint(req.prompt)
+    sys_prompt = f"{req.system} {mode_boost} {acc_rule} {lang_rule}{mem_block}{rag_block}{math_block}{web_block}".strip()
 
     contents = []
     for m in (req.history or [])[-10:]:
@@ -373,17 +613,20 @@ async def ask_ai(req: AskReq):
     else:
         contents.append({"role": "user", "parts": user_parts})
 
-    models_to_try = build_model_chain(req.model)
+    brain_tier = classify_brain_tier(req.prompt, req.mode, has_media)
+    models_to_try = build_model_chain(req.model, brain_tier)
     last_err = None
     last_status = 502
+    gen_temp = 0.25 if brain_tier == "deep" else 0.15
+    gen_tokens = 8192 if brain_tier == "deep" else 4096
 
-    async with httpx.AsyncClient(timeout=38.0) as client:
+    async with httpx.AsyncClient(timeout=48.0 if brain_tier == "deep" else 38.0) as client:
         for mdl in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
             payload = {
                 "contents": contents,
                 "systemInstruction": {"parts": [{"text": sys_prompt}]},
-                "generationConfig": {"temperature": 0.15, "topP": 0.85, "maxOutputTokens": 4096},
+                "generationConfig": {"temperature": gen_temp, "topP": 0.9, "maxOutputTokens": gen_tokens},
             }
             if not has_media:
                 payload["tools"] = [{"google_search": {}}]
@@ -420,6 +663,7 @@ async def ask_ai(req: AskReq):
                             "source": final_src,
                             "sources": sources[:4],
                             "model_used": mdl,
+                            "brain_tier": brain_tier,
                             "cached": False,
                             "agent_commands_enabled": True,
                             "bilingual_analysis": True,
@@ -456,6 +700,7 @@ class LufiyaReq(BaseModel):
     current_tab: str = "home"
     stats: dict = {}
     history: list = []
+    memory: dict = {}
 
 TTS_CACHE: dict[str, tuple[float, bytes, str]] = {}
 
@@ -493,13 +738,14 @@ def _extract_json_obj(raw: str) -> dict:
         return {}
 
 @app.post("/api/ai/lufiya")
-async def lufiya_brain(req: LufiyaReq):
+async def lufiya_brain(req: LufiyaReq, request: Request):
+    enforce_rate_limit(request)
     user_text = (req.text or "").strip()[:1200]
     if not user_text:
         raise HTTPException(status_code=400, detail="Text is required")
 
     lang = detect_lang(user_text)
-    role = "admin" if (req.role or "").strip().lower() == "admin" else "student"
+    role, _verified_email = await verify_firebase_role(request, req.role)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured")
@@ -513,12 +759,13 @@ async def lufiya_brain(req: LufiyaReq):
     }.get(lang, "Match the user's exact language and script.")
 
     stats_str = str(req.stats or {})[:350]
+    mem_str = format_memory_block(req.memory)[:600]
     sys_prompt = f"""You are Lufiya, the smart, warm voice & command AI assistant built into ExamAura Pro (Indian competitive exam prep platform: SSC, Railways, WBPSC, Banking, UPSC).
 Your job is to understand EVERYTHING the user says — even with voice-recognition typos, informal Bangla/Banglish/Hindi/English slang, indirect requests, or multi-step instructions — and output STRICT JSON ONLY.
 
 User role: {role}
 Current screen: view={req.current_view}, tab={req.current_tab}
-User live stats: {stats_str}
+User live stats: {stats_str}{mem_str}
 Language rule: {lang_rule}
 
 Allowed actions (output ONLY from this list):
@@ -526,6 +773,11 @@ Allowed actions (output ONLY from this list):
 - {{"action":"nav","tab":"home"|"live"|"free"|"series"|"chapter"|"pyq"|"dailyquiz"|"study"|"chat"|"dest"|"toppers"|"mistakes"|"saved"|"history"|"rank"|"drawer"|"ai_studio","label":"...","safeInstant":true,"adminOnly":false}}
 - {{"action":"run_analysis","scope":"student"|"platform_and_student","label":"Bilingual Analysis","safeInstant":true,"adminOnly":false}}
 - {{"action":"undo","label":"Undo last action","safeInstant":true,"adminOnly":false}}
+- {{"action":"save_memory","note":"<short fact to remember>","label":"Save to Memory","safeInstant":true,"adminOnly":false}}
+- {{"action":"list_memory","label":"Show Saved Memory","safeInstant":true,"adminOnly":false}}
+- {{"action":"clear_memory","label":"Clear Memory","safeInstant":true,"adminOnly":false}}
+- {{"action":"set_ai_mode","mode":"deep"|"tutor"|"web"|"exam"|"bangla"|"code","label":"Switch AI Mode","safeInstant":true,"adminOnly":false}}
+- {{"action":"open_pro_modal","label":"Open PRO Plans","safeInstant":true,"adminOnly":false}}
 - Admin-only actions (ONLY include if user role is admin):
   - {{"action":"nav","tab":"admin_stats"|"admin_tests"|"admin_users"|"admin_content"|"admin_chat"|"admin_settings","label":"...","safeInstant":true,"adminOnly":true}}
   - {{"action":"set_ticker","text":"<notice text>","label":"Publish Notice","safeInstant":false,"adminOnly":true}}
@@ -586,6 +838,7 @@ Return ONLY valid JSON with exact keys:
                         "suggestions": safe_sugg,
                         "lang": lang,
                         "model_used": mdl,
+                            "brain_tier": brain_tier,
                     }
             except Exception:
                 continue
@@ -650,3 +903,246 @@ async def synthesize_tts(req: TtsReq):
             pass
 
     raise HTTPException(status_code=503, detail="Cloud neural audio unavailable; use client fallback")
+
+
+
+@app.post("/api/ai/stream")
+async def stream_ai(req: AskReq, request: Request):
+    """Real Server-Sent Events (SSE) word-by-word streaming endpoint with RAG, Memory, Math Verifier & Live Web."""
+    import json as _json
+    enforce_rate_limit(request)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured on Render server")
+
+    has_media = bool(req.image_data_url or req.file_data_url or req.file_text)
+    lang = detect_lang(req.prompt)
+    if req.mode == "bangla" and lang == "en":
+        lang = "bn"
+
+    wants_bilingual = bool(re.search(r"\b(bilingual|bangla\s*\+?\s*english|english\s*\+?\s*bangla|translate)\b", req.prompt or "", re.I))
+    lang_rule = (
+        "Respond clearly in the exact bilingual or translated format requested by the user."
+        if wants_bilingual else {
+            "bn": "STRICT LANGUAGE: Reply 100% in natural, clear Bengali script (বাংলা).",
+            "bn_latn": "STRICT LANGUAGE: Reply 100% in natural Romanized Bengali (Banglish, Latin letters).",
+            "hi": "STRICT LANGUAGE: Reply 100% in natural Devanagari Hindi.",
+            "hi_latn": "STRICT LANGUAGE: Reply 100% in natural Romanized Hindi (Hinglish).",
+            "en": "STRICT LANGUAGE: Reply 100% in clear, natural Indian English.",
+        }[lang]
+    )
+
+    use_web = (not has_media) and needs_live_web(req.prompt, req.force_web, req.mode)
+    brain_tier = classify_brain_tier(req.prompt, req.mode, has_media)
+    today_str = datetime.now().strftime("%A, %B %d, %Y")
+
+    async def event_gen():
+        def sse(obj: dict) -> str:
+            return "data: " + _json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+        web_ctx, web_src, sources = ("", "none", [])
+        if use_web:
+            yield sse({"type": "stage", "label": "Searching live web... / লাইভ তথ্য খোঁজা হচ্ছে..."})
+            web_ctx, web_src, sources = await fetch_live_web_context(req.prompt, lang)
+        elif (req.rag_context or "").strip():
+            yield sse({"type": "stage", "label": "Reading Study Vault notes... / নোটস যাচাই হচ্ছে..."})
+        elif brain_tier == "deep":
+            yield sse({"type": "stage", "label": "Deep Brain thinking... / গভীর বিশ্লেষণ চলছে..."})
+
+        mem_block = format_memory_block(req.memory)
+        rag_block = (
+            f"\n\nEXAMAURA STUDY VAULT RAG CONTEXT:\n{req.rag_context[:2600]}"
+            if (req.rag_context or "").strip() else ""
+        )
+        math_block = extract_verified_math_hint(req.prompt)
+        web_block = (
+            f"\n\nLIVE WEB SEARCH RESULTS ({web_src}, {today_str}):\n{web_ctx}\nPrioritize these verified facts and dates."
+            if web_ctx else ""
+        )
+        web_guard = (
+            "CRITICAL FACT-CHECK: If verified live search results are missing for a 2025/2026 election, CM/PM, or live score, DO NOT GUESS. Say live verification is needed."
+            if use_web and not web_ctx else ""
+        )
+        mode_boost = {
+            "deep": "DEEP THINK SUPER BRAIN MODE: Think step-by-step, verify edge cases, and explain thoroughly.",
+            "exam": "EXAM MODE: Direct answer first, step-by-step verification, shortcut trick, and negative-marking trap.",
+            "web": "LIVE WEB MODE: Synthesize latest verified facts with dates.",
+            "code": "CODE MODE: Clean runnable code with concise explanation.",
+            "bangla": "BANGLA TUTOR MODE: Warm Bengali explanation with clear examples.",
+            "tutor": "UNIVERSAL PRO MODE: Direct, well-structured, accurate answer.",
+        }.get(req.mode, "")
+
+        sys_prompt = f"{req.system} {mode_boost} CURRENT DATE: {today_str}. {web_guard} {lang_rule}{mem_block}{rag_block}{math_block}{web_block}".strip()
+
+        contents = []
+        for m in (req.history or [])[-10:]:
+            if isinstance(m, dict) and m.get("text"):
+                r_name = "user" if m.get("role") == "user" else "model"
+                contents.append({"role": r_name, "parts": [{"text": str(m["text"])[:2400]}]})
+
+        prompt_text = (req.prompt or "").strip()
+        if req.file_text:
+            prompt_text = f"{prompt_text}\n\n[Attached File: {req.file_name or 'file'}]\n{req.file_text[:15000]}"
+
+        user_parts = [{"text": prompt_text or "Analyze the attached image or document clearly."}]
+        img_part = parse_data_url(req.image_data_url)
+        if img_part:
+            user_parts.append({"inlineData": img_part})
+        file_part = parse_data_url(req.file_data_url)
+        if file_part:
+            user_parts.append({"inlineData": file_part})
+        contents.append({"role": "user", "parts": user_parts})
+
+        models_to_try = build_model_chain(req.model, brain_tier)
+        gen_temp = 0.25 if brain_tier == "deep" else 0.15
+        gen_tokens = 8192 if brain_tier == "deep" else 4096
+
+        streamed_any = False
+        used_model = ""
+        async with httpx.AsyncClient(timeout=55.0) as client:
+            for mdl in models_to_try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:streamGenerateContent?alt=sse&key={api_key}"
+                payload = {
+                    "contents": contents,
+                    "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                    "generationConfig": {"temperature": gen_temp, "topP": 0.9, "maxOutputTokens": gen_tokens},
+                }
+                if not has_media and use_web and not web_ctx:
+                    payload["tools"] = [{"google_search": {}}]
+
+                try:
+                    async with client.stream("POST", url, json=payload) as r:
+                        if r.status_code != 200:
+                            continue
+                        used_model = mdl
+                        async for raw_line in r.aiter_lines():
+                            if not raw_line or not raw_line.startswith("data:"):
+                                continue
+                            chunk_str = raw_line[5:].strip()
+                            if not chunk_str or chunk_str == "[DONE]":
+                                continue
+                            try:
+                                obj = _json.loads(chunk_str)
+                            except Exception:
+                                continue
+                            for cand in obj.get("candidates") or []:
+                                for part in (cand.get("content") or {}).get("parts") or []:
+                                    t = part.get("text")
+                                    if t:
+                                        streamed_any = True
+                                        yield sse({"type": "token", "text": t})
+                                gm = cand.get("groundingMetadata") or {}
+                                if not sources and gm.get("groundingChunks"):
+                                    for ch in (gm.get("groundingChunks") or [])[:4]:
+                                        w = ch.get("web") or {}
+                                        if w.get("title") and w.get("uri"):
+                                            sources.append({"title": str(w["title"])[:85], "url": str(w["uri"])})
+                        if streamed_any:
+                            break
+                except Exception:
+                    if streamed_any:
+                        break
+                    continue
+
+        if not streamed_any:
+            yield sse({"type": "error", "detail": "Stream unavailable — switching to standard response"})
+            return
+
+        final_src = web_src if web_ctx else ("study-rag" if (req.rag_context or "").strip() else ("gemini-vision" if has_media else ("google-grounding" if sources else "gemini")))
+        yield sse({
+            "type": "done",
+            "meta": {
+                "source": final_src,
+                "sources": sources[:4],
+                "web_used": bool(web_ctx or sources),
+                "rag_used": bool((req.rag_context or "").strip()),
+                "math_verified": bool(math_block),
+                "vision_used": has_media,
+                "model_used": used_model,
+                "brain_tier": brain_tier,
+                "streamed": True,
+            },
+        })
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+class AgentReq(BaseModel):
+    goal: str
+    role: str = "student"
+    stats: dict = {}
+    memory: dict = {}
+    rag_context: str = ""
+
+@app.post("/api/ai/agent")
+async def run_agent_loop(req: AgentReq, request: Request):
+    """True Multi-Step Agentic Loop: Plan -> Execute Backend Tools (Math / Live Web / RAG) -> Verify -> Synthesize."""
+    enforce_rate_limit(request)
+    role, _ = await verify_firebase_role(request, req.role)
+    goal = (req.goal or "").strip()[:1200]
+    if not goal:
+        raise HTTPException(status_code=400, detail="Goal is required")
+
+    lang = detect_lang(goal)
+    steps = []
+    tool_outputs = []
+
+    # Step 1: Math Tool Check
+    math_hint = extract_verified_math_hint(goal)
+    if math_hint:
+        steps.append({"step": 1, "tool": "math_verifier", "status": "ok", "summary": math_hint.strip()})
+        tool_outputs.append(math_hint.strip())
+
+    # Step 2: Study Vault RAG Check
+    if (req.rag_context or "").strip():
+        steps.append({"step": len(steps) + 1, "tool": "study_vault_rag", "status": "ok", "summary": "Matched ExamAura Study Vault notes"})
+        tool_outputs.append("STUDY VAULT NOTES:\n" + req.rag_context[:2000])
+
+    # Step 3: Live Web Tool Check
+    sources = []
+    if needs_live_web(goal, False, "tutor"):
+        web_ctx, web_src, sources = await fetch_live_web_context(goal, lang)
+        steps.append({"step": len(steps) + 1, "tool": "live_web_search", "status": "ok" if web_ctx else "empty", "summary": f"Provider: {web_src}"})
+        if web_ctx:
+            tool_outputs.append(f"LIVE WEB ({web_src}):\n{web_ctx}")
+
+    # Step 4: Synthesize final verified response using Deep Brain
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not configured")
+
+    mem_block = format_memory_block(req.memory)
+    tool_block = ("\n\nVERIFIED TOOL OUTPUTS:\n" + "\n\n".join(tool_outputs)) if tool_outputs else ""
+    sys_p = f"You are ExamAura Autonomous Agent (role={role}). Synthesize a clear, verified, step-by-step response matching the user's language ({lang}).{mem_block}{tool_block}"
+
+    models = build_model_chain("gemini-2.5-pro", "deep")
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        for mdl in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+            payload = {
+                "systemInstruction": {"parts": [{"text": sys_p}]},
+                "contents": [{"role": "user", "parts": [{"text": goal}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+            }
+            try:
+                r = await client.post(url, json=payload)
+                if r.status_code == 200:
+                    data = r.json()
+                    txt = "".join(
+                        p.get("text", "")
+                        for c in data.get("candidates", [])
+                        for p in (c.get("content") or {}).get("parts", [])
+                    ).strip()
+                    if txt:
+                        steps.append({"step": len(steps) + 1, "tool": "deep_synthesizer", "status": "ok", "summary": mdl})
+                        return {
+                            "text": clean_output(txt),
+                            "steps": steps,
+                            "sources": sources[:4],
+                            "model_used": mdl,
+                            "role_verified": role,
+                        }
+            except Exception:
+                continue
+
+    raise HTTPException(status_code=502, detail="Agent loop synthesis failed")

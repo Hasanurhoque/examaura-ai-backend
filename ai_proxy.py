@@ -12,15 +12,36 @@ except Exception:
     edge_tts = None
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Ultimate AI Proxy (v40 - Crystal-Clear Neural TTS + Fixed Lufiya Brain + In-Popup Streaming)")
+app = FastAPI(title="ExamAura Production Ultra AI Proxy (v42 - Locked CORS + Security Headers + HD Neural TTS + SSE Stream)")
+
+DEFAULT_ALLOWED_ORIGINS = [
+    "https://examaura-pro.junu760286.workers.dev",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+_env_origins = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGINS = list(dict.fromkeys(DEFAULT_ALLOWED_ORIGINS + _env_origins))
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https://([a-z0-9-]+\.)?examaura-pro\.pages\.dev$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "HEAD", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Firebase-Token"],
 )
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 # Smart in-memory TTL cache (instant repeat answers + saves Gemini quota)
 AI_CACHE: dict[str, tuple[float, dict]] = {}
@@ -486,14 +507,14 @@ def build_model_chain(requested: str, brain_tier: str = "fast") -> list[str]:
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
 async def ping():
-    return {"ok": True, "v": "v40", "ts": int(time.time())}
+    return {"ok": True, "v": "v42", "ts": int(time.time())}
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v40",
+        "version": "v42",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -502,11 +523,15 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v40",
+        "version": "v42",
         "vision_enabled": True,
         "lufiya_nlu": True,
         "tts_wav": True,
         "tts_edge_neural": edge_tts is not None,
+        "prompt_enhancer": True,
+        "cinematic_ui": True,
+        "cors_locked": True,
+        "allowed_origins_count": len(ALLOWED_ORIGINS),
         "super_brain": True,
         "deep_think_pro": True,
         "long_term_memory": True,
@@ -1248,3 +1273,58 @@ async def run_agent_loop(req: AgentReq, request: Request):
                 continue
 
     raise HTTPException(status_code=502, detail="Agent loop synthesis failed")
+
+
+
+class EnhanceReq(BaseModel):
+    prompt: str
+    mode: str = "tutor"
+
+@app.post("/api/ai/enhance")
+async def enhance_prompt(req: EnhanceReq, request: Request):
+    """1-click Smart Prompt Enhancer: turns short/rough prompts into crisp, high-scoring exam/study/code prompts."""
+    enforce_rate_limit(request)
+    raw = (req.prompt or "").strip()[:500]
+    if not raw:
+        raise HTTPException(status_code=400, detail="Prompt is required")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY missing")
+
+    lang = detect_lang(raw)
+    lang_hint = {
+        "bn": "Write the improved prompt in clear Bengali (বাংলা).",
+        "bn_latn": "Write the improved prompt in clear Romanized Bengali (Banglish).",
+        "hi": "Write the improved prompt in clear Hindi (हिन्दी).",
+        "hi_latn": "Write the improved prompt in clear Hinglish.",
+        "en": "Write the improved prompt in clear Indian English.",
+    }.get(lang, "Match the user's language.")
+
+    sys_p = (
+        f"You are an expert prompt engineer for ExamAura Pro (Indian competitive exams & coding). "
+        f"Rewrite the user's rough prompt into a single sharp, specific, high-clarity prompt (max 35 words) "
+        f"tailored for mode='{req.mode}'. {lang_hint} Return ONLY the improved prompt text with no quotes or preamble."
+    )
+    payload = {
+        "systemInstruction": {"parts": [{"text": sys_p}]},
+        "contents": [{"role": "user", "parts": [{"text": raw}]}],
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 120},
+    }
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        for mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+                r = await client.post(url, json=payload)
+                if r.status_code == 200:
+                    data = r.json()
+                    out = "".join(
+                        p.get("text", "")
+                        for c in data.get("candidates", [])
+                        for p in (c.get("content") or {}).get("parts", [])
+                    ).strip()
+                    out = re.sub(r'^["\'`]+|["\'`]+$', "", out).strip()
+                    if out:
+                        return {"enhanced": out, "lang": lang, "model_used": mdl}
+            except Exception:
+                continue
+    return {"enhanced": raw, "lang": lang, "model_used": "fallback"}

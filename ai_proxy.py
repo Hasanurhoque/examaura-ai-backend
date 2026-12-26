@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import os, re, time, hashlib, httpx
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Co-Pilot Proxy (v34 - Lufiya Universal NLU Brain + Playable Neural WAV TTS)")
+app = FastAPI(title="ExamAura Co-Pilot Proxy (v35 - Verified Lufiya UI + Universal Brain + Playable WAV TTS)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -51,7 +51,7 @@ HINGLISH_RE = re.compile(
 
 LIVE_WEB_RE = re.compile(
     r"\b(latest|current|today|now|recent|breaking|live|2025|2026|2027|election|vote|poll|"
-    r"cm|chief minister|pm|prime minister|president|governor|cabinet|minister|score|match|"
+    r"cm|chief\s*minister|chif\s*minister|chifminister|pm|prime\s*minister|president|governor|cabinet|minister|electio|vote|seat|score|match|"
     r"ipl|cricket|football|world cup|olympics|medal|price|rate|repo rate|gold|petrol|rupee|"
     r"news|update|headline|who is|current affairs|notification|vacancy|admit card|result|"
     r"cutoff|exam date|ssc|rrb|ntpc|upsc|wbpsc|budget|rbi|isro|drdo|nobel|award|weather|"
@@ -269,7 +269,7 @@ async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v34",
+        "version": "v35",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -278,8 +278,10 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v34",
+        "version": "v35",
         "vision_enabled": True,
+        "lufiya_nlu": True,
+        "tts_wav": True,
         "google_news_rss": True,
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),
         "serper_configured": bool(os.getenv("SERPER_API_KEY", "").strip()),

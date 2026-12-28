@@ -12,7 +12,7 @@ except Exception:
     edge_tts = None
 
 APP_START_TS = time.time()
-app = FastAPI(title="ExamAura Production Ultra AI Proxy (v42 - Locked CORS + Security Headers + HD Neural TTS + SSE Stream)")
+app = FastAPI(title="ExamAura Executive Premium AI Proxy (v43 - Smart Command Brain + Flexible Origin Guard + HD Neural TTS)")
 
 DEFAULT_ALLOWED_ORIGINS = [
     "https://examaura-pro.junu760286.workers.dev",
@@ -29,7 +29,7 @@ ALLOWED_ORIGINS = list(dict.fromkeys(DEFAULT_ALLOWED_ORIGINS + _env_origins))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https://([a-z0-9-]+\.)?examaura-pro\.pages\.dev$",
+    allow_origin_regex=r"^https://([a-z0-9-]+\.)?(workers\.dev|pages\.dev|netlify\.app)$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "HEAD", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Firebase-Token"],
@@ -507,14 +507,14 @@ def build_model_chain(requested: str, brain_tier: str = "fast") -> list[str]:
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
 async def ping():
-    return {"ok": True, "v": "v42", "ts": int(time.time())}
+    return {"ok": True, "v": "v43", "ts": int(time.time())}
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v42",
+        "version": "v43",
         "uptime_sec": int(time.time() - APP_START_TS),
     }
 
@@ -523,7 +523,7 @@ async def health():
     return {
         "status": "ok",
         "service": "examaura-super-ai",
-        "version": "v42",
+        "version": "v43",
         "vision_enabled": True,
         "lufiya_nlu": True,
         "tts_wav": True,
@@ -808,6 +808,9 @@ Allowed actions (output ONLY from this list):
 - {{"action":"clear_memory","label":"Clear Memory","safeInstant":true,"adminOnly":false}}
 - {{"action":"set_ai_mode","mode":"deep"|"tutor"|"web"|"exam"|"bangla"|"code","label":"Switch AI Mode","safeInstant":true,"adminOnly":false}}
 - {{"action":"open_pro_modal","label":"Open PRO Plans","safeInstant":true,"adminOnly":false}}
+- {{"action":"sync_cloud","label":"Sync Cloud Data","safeInstant":true,"adminOnly":false}}
+- {{"action":"scroll_top","label":"Scroll to Top","safeInstant":true,"adminOnly":false}}
+- {{"action":"switch_panel","target":"student"|"admin","label":"Switch Admin/Student Panel","safeInstant":true,"adminOnly":true}}
 - Admin-only actions (ONLY include if user role is admin):
   - {{"action":"nav","tab":"admin_stats"|"admin_tests"|"admin_users"|"admin_content"|"admin_chat"|"admin_settings","label":"...","safeInstant":true,"adminOnly":true}}
   - {{"action":"set_ticker","text":"<notice text>","label":"Publish Notice","safeInstant":false,"adminOnly":true}}

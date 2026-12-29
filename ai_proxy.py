@@ -211,7 +211,7 @@ def extract_verified_math_hint(prompt: str) -> str:
 class AskReq(BaseModel):
     prompt: str
     system: str = ""
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     history: list = []
     mode: str = "tutor"
     force_web: bool = False
@@ -488,16 +488,16 @@ def build_model_chain(requested: str, brain_tier: str = "fast") -> list[str]:
         candidates = [
             "gemini-2.5-pro",
             req_m,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
         ]
     else:
         candidates = [
             req_m,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
         ]
     out = []
     for m in candidates:
@@ -846,7 +846,7 @@ Return ONLY valid JSON with exact keys:
         },
     }
 
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
     async with httpx.AsyncClient(timeout=22.0) as client:
         for mdl in models:
             try:
@@ -1314,7 +1314,7 @@ async def enhance_prompt(req: EnhanceReq, request: Request):
         "generationConfig": {"temperature": 0.35, "maxOutputTokens": 120},
     }
     async with httpx.AsyncClient(timeout=12.0) as client:
-        for mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+        for mdl in ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite"):
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
                 r = await client.post(url, json=payload)

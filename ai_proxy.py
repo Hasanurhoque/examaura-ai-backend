@@ -648,7 +648,7 @@ async def ask_ai(req: AskReq, request: Request):
     last_err = None
     last_status = 502
     gen_temp = 0.25 if brain_tier == "deep" else 0.15
-    gen_tokens = 8192 if brain_tier == "deep" else 4096
+    gen_tokens = 12288 if brain_tier == "deep" else 8192
 
     async with httpx.AsyncClient(timeout=48.0 if brain_tier == "deep" else 38.0) as client:
         for mdl in models_to_try:
